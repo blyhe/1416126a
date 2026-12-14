@@ -94,6 +94,12 @@ def check(plan, out):
             errors.append([page['page'],'未授权对象变化',page['diff']['unexpected']])
     if len(prs.slides) != plan['count']:
         errors.append('源稿页数错误')
+    report['outline'] = [s['title'] for s in evidence['slides']]
+    if 'required_roles' in plan and plan['required_roles'] != [s.get('role') for s in plan['slides']]:
+        errors.append('页面角色或顺序与规定不符')
+    for path, meta in evidence['origins'].items():
+        if not Path(path).is_file() or digest(path) != meta['sha256']:
+            errors.append(['迁移起始稿缺失或版本改变', path])
     pages = []
     for n, (sl, spec) in enumerate(zip(prs.slides,plan['slides']), 1):
         content = list(texts(sl.shapes))
@@ -103,6 +109,14 @@ def check(plan, out):
             errors.append([n,'空白或隐藏'])
         if not note.strip() or norm(note) in norm(''.join(content)):
             errors.append([n,'备注缺失或复述'])
+        for key in ('role','claim','uncertainty'):
+            if not spec.get(key):
+                errors.append([n,'页级信息缺失',key])
+        for phrase in spec.get('must_show',[]):
+            if not norm(phrase) or not any(norm(phrase) in norm(t) for t in content):
+                errors.append([n,'必显内容缺失',phrase])
+        if any(not ref.get('supports') for ref in spec['refs']):
+            errors.append([n,'引用缺少支持内容'])
         support = []
         cited = set()
         for ref in spec['refs']:
@@ -122,12 +136,55 @@ def check(plan, out):
         slide_code = set()
         for t in content + [note]:
             slide_code.update(labels(t))
+        timing = evidence['rehearsal'][n-1]
+        if timing['slack'] < 0:
+            errors.append([n,'预计讲稿超时',-timing['slack']])
+        for qa in spec.get('qa', []):
+            idx = qa.get('ref')
+            if type(idx) is not int or not 1 <= idx <= len(spec['refs']) or not all(qa.get(k) for k in ('q','a','limit')):
+                errors.append([n,'问答缺项或引用越界'])
+            elif set(numbers(qa['a'])) - set(numbers(spec['refs'][idx-1]['quote'])):
+                errors.append([n,'问答量值缺少对应证据',qa['q']])
+        boxes = spec.get('boxes', [])
+        for box, shape in zip(boxes,list(sl.shapes)[-len(boxes):]):
+            if 'chart' not in box:
+                continue
+            cfg = box['chart']
+            names, values = zip(*cfg['rows'])
+            if not shape.has_chart:
+                errors.append([n,'原生图表缺失'])
+                continue
+            chart = shape.chart
+            if (tuple(c.label for c in chart.plots[0].categories) != names or
+                    tuple(chart.series[0].values) != tuple(map(float,values)) or
+                    chart.series[0].name != f"{cfg['label']} ({cfg['unit'].strip()})"):
+                errors.append([n,'图表组别、顺序、单位或值不符'])
+            title = f"{cfg['label']} ({cfg['unit'].strip()})"
+            if not chart.value_axis.has_title or chart.value_axis.axis_title.text_frame.text != title:
+                errors.append([n,'图表纵轴标题或单位不符'])
+            pages[n-1] = pages[n-1] + [*names,*values,cfg['unit'].strip(),cfg['label']]
+            source = spec['refs'][cfg['ref']-1]
+            for value in values:
+                if norm(value+cfg['unit']) not in norm(source['quote']):
+                    errors.append([n,'图表量值与单位缺少证据',value])
+            if labels(source['loc']) - set().union(*(labels(t) for t in content)):
+                errors.append([n,'图表编号未在正文出现'])
         for binding in spec.get('bindings', []):
+            if type(binding.get('ref')) is not int or not 1 <= binding['ref'] <= len(spec['refs']):
+                errors.append([n,'组值引用越界'])
+                continue
             expected = norm(binding['pair'])
             quote = norm(spec['refs'][binding['ref']-1]['quote'])
-            actual = [norm(t) for t in content]
-            actual += [norm(''.join(c.text for c in row.cells)) for sh in sl.shapes if sh.has_table for row in sh.table.rows]
-            if not expected or expected not in quote or not any(expected in line for line in actual):
+            tables = [sh for sh in sl.shapes if sh.has_table]
+            if 'table' in binding or (tables and binding.get('target') != 'text'):
+                index = binding.get('table',1)
+                rows = tables[index-1].table.rows if type(index) is int and 1 <= index <= len(tables) else []
+                actual = [norm(''.join(c.text for c in row.cells)) for i,row in enumerate(rows,1)
+                          if binding.get('row',i)==i]
+                matched = expected in actual
+            else:
+                matched = any(expected in norm(sh.text) for sh in sl.shapes if sh.has_text_frame)
+            if not expected or expected not in quote or not matched:
                 errors.append([n,'组别与数值配对不符',binding['pair']])
         if not cited and slide_code:
             errors.append([n,'含论文图表标签的页面没有带标签定位的来源'])
@@ -183,10 +240,45 @@ def check(plan, out):
             report.update(render='已实际导出', pdf_sha256=digest(pdf))
     except Exception as exc:
         errors.append(['渲染或回读失败',str(exc)])
+    report['review_pages'] = sorted({e[0] for e in errors if isinstance(e,list) and isinstance(e[0],int)})
     save(out/'checks.json',report)
     print(json.dumps(report, ensure_ascii=False))
     return int(bool(errors))
 
 
+def contract_errors(case, result):
+    errors = []
+    if not isinstance(result,dict):
+        return ['结果应为对象']
+    if result.get('case_id') != case['case_id']:
+        errors.append('case_id 不一致')
+    contract = case['output_contract']
+    if isinstance(contract,dict) and ('properties' in contract or contract.get('type')=='object'):
+        try:
+            from jsonschema.validators import validator_for
+            schema = json.dumps(contract)
+            if re.search(r'"\$(?:dynamicRef|recursiveRef|ref)"\s*:\s*"(?!#)',schema):
+                return errors + ['存在外部引用，离线请手动核对']
+            validator = validator_for(contract)
+            validator.check_schema(contract)
+            errors.extend(f'{e.json_path}: {e.message}' for e in validator(contract).iter_errors(result))
+        except Exception as exc:
+            errors.append(f'合同校验未完成：{exc}')
+    else:
+        fields = contract.get('required',contract) if isinstance(contract,dict) else contract
+        if isinstance(fields,dict):
+            fields = list(fields)
+        if not isinstance(fields,list) or not fields or not all(isinstance(k,str) for k in fields):
+            errors.append('非标准合同，需按原件逐项人工检查')
+        else:
+            errors.extend('缺少字段 '+k for k in fields if k not in result)
+    return errors
+
+
 if __name__ == '__main__':
+    if sys.argv[1]=='contract':
+        case, result = [json.loads(Path(f).read_text(encoding='utf-8-sig')) for f in sys.argv[2:]]
+        issues = contract_errors(case,result)
+        print(json.dumps({'issues':issues},ensure_ascii=False))
+        sys.exit(int(bool(issues)))
     sys.exit(check(json.loads(Path(sys.argv[1]).read_text(encoding='utf-8-sig')), Path(sys.argv[2])))

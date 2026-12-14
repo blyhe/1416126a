@@ -1,4 +1,6 @@
 import argparse
+import re
+import math
 import hashlib
 import json
 import sys
@@ -39,6 +41,8 @@ def describe(sh, prs):
         info['text'] = sh.text
     if sh.has_table:
         info['rows'] = [[c.text for c in row.cells] for row in sh.table.rows]
+    if sh.has_chart:
+        info['chart_series'] = [dict(name=s.name,values=list(s.values)) for s in sh.chart.series]
     if hasattr(sh, 'shapes'):
         info['children'] = [describe(s, prs) for s in sh.shapes]
     return info
@@ -101,7 +105,10 @@ def put(sh, spec, prs):
         sh.left, sh.top, sh.width, sh.height = rectangle(spec['rect'], prs)
     if not sh.has_text_frame:
         raise ValueError(f'{sh.name} 不是文本对象')
-    frame = sh.text_frame
+    write_frame(sh.text_frame, spec)
+
+
+def write_frame(frame, spec):
     lines = spec['text'].split('\n')
     # 保留原有的段落和首个文字片段样式，避免整框重置主题。
     for i, line in enumerate(lines):
@@ -120,7 +127,7 @@ def put(sh, spec, prs):
         frame._txBody.remove(p._p)
 
 
-def add_box(sl, spec, prs):
+def add_box(sl, spec, prs, refs):
     x, y, w, h = rectangle(spec['rect'], prs)
     if 'table' in spec:
         rows = spec['table']
@@ -132,6 +139,43 @@ def add_box(sl, spec, prs):
                 cell = sh.table.cell(i, j)
                 cell.text = str(val)
                 cell.text_frame.paragraphs[0].font.size = Pt(spec.get('pt', 18))
+    elif 'chart' in spec:
+        from pptx.chart.data import CategoryChartData
+        from pptx.enum.chart import XL_CHART_TYPE
+        cfg = spec['chart']
+        idx, unit, rows = cfg['ref'], cfg['unit'].strip(), cfg['rows']
+        if type(idx) is not int or not 1 <= idx <= len(refs) or not unit or not rows:
+            raise ValueError('图表缺少有效来源、单位或数据')
+        quote = refs[idx-1]['quote'].replace('−','-')
+        names, values = zip(*rows)
+        if len(set(names)) != len(rows) or any(not isinstance(v,str) or not re.fullmatch(r'-?\d+(?:\.\d+)?',v) or len(v.replace('.','').lstrip('-'))>15 for v in values):
+            raise ValueError('组名重复或非可靠定点数字，改用原表')
+        precision = {len(v.partition('.')[2]) for v in values}
+        if len(precision)!=1:
+            raise ValueError('精度不一致，改用原表')
+        for name, value in rows:
+            pattern = r'(?<!\w)' + r'\s*'.join(map(re.escape,(name,value,unit))) + r'(?![a-zA-Z0-9/])'
+            if not name.strip() or not re.search(pattern,quote):
+                raise ValueError(f'图表数据与引用不符：{name} {value} {unit}')
+        digits = precision.pop()
+        fmt = '0' + ('.'+'0'*digits if digits else '')
+        data = CategoryChartData()
+        data.categories = names
+        nums = [float(v) for v in values]
+        title = f"{cfg['label']} ({unit})"
+        data.add_series(title,nums,number_format=fmt)
+        sh = sl.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED,x,y,w,h,data)
+        chart = sh.chart
+        chart.has_legend = False
+        chart.value_axis.axis_title.text_frame.text = title
+        if min(nums)>=0:
+            chart.value_axis.minimum_scale = 0
+        elif max(nums)<=0:
+            chart.value_axis.maximum_scale = 0
+        plot = chart.plots[0]
+        plot.has_data_labels = True
+        plot.data_labels.number_format = fmt
+        plot.data_labels.font.size = Pt(16)
     elif 'image' in spec:
         with Image.open(spec['image']) as im:
             a, b = im.size
@@ -152,7 +196,8 @@ def build(plan, out):
     pages = plan['slides']
     if not pages or len(pages) != plan['count']:
         raise ValueError('页数与计划不一致')
-    if any(p['seconds'] <= 0 for p in pages) or sum(p['seconds'] for p in pages) > plan['seconds']:
+    reserve = plan.get('reserve', 0)
+    if reserve < 0 or any(p['seconds'] <= 0 or p.get('pause', 0) < 0 for p in pages) or sum(p['seconds'] for p in pages) + reserve > plan['seconds']:
         raise ValueError('超时或未分配讲解时间')
     old = list(prs.slides)
     order = []
@@ -190,8 +235,17 @@ def build(plan, out):
         shapes = {s.shape_id: s for s in sl.shapes}
         for idx, text in page.get('replace', {}).items():
             put(shapes[int(idx)], text, prs)
+        for patch in page.get('cells', []):
+            obj = shapes.get(patch['id'])
+            r, c = patch['row'], patch['col']
+            if obj is None or not obj.has_table or not (1 <= r <= len(obj.table.rows) and 1 <= c <= len(obj.table.columns)):
+                raise ValueError(f'第 {n} 页原表或单元格不存在：{r},{c}')
+            cell = obj.table.cell(r-1,c-1)
+            if cell.is_spanned or cell.text != patch['before']:
+                raise ValueError(f'第 {n} 页旧值冲突或合并格非起点：{r},{c}')
+            write_frame(cell.text_frame, {'text':patch['text']})
         for box in page.get('boxes', []):
-            add_box(sl, box, prs)
+            add_box(sl, box, prs, page['refs'])
         if 'notes' in page:
             sl.notes_slide.notes_text_frame.text = page['notes']
     # 全部新页创建完再移除旧页，避免重用被引用的页部件名称。
@@ -223,13 +277,21 @@ def build(plan, out):
                     changed=sorted(k for k in a.keys() & b.keys() if a[k]!=b[k]))
         if prior is not None:
             allowed = {int(i) for i in page.get('replace',{})} | {prior.placeholders[int(i)].shape_id for i in page.get('slots',{})}
+            allowed.update(item['id'] for item in page.get('cells', []))
             diff['unexpected'] = sorted(set(diff['changed'])-allowed | set(diff['removed']))
         proof['slides'].append(dict(page=n, diff=diff, layout=sl.slide_layout.name,
             layout_part=str(sl.slide_layout.part.partname), master_part=str(sl.slide_layout.slide_master.part.partname),
             objects=[describe(s, prs) for s in sl.shapes],
             title=sl.shapes.title.text if sl.shapes.title is not None else page.get('claim', ''),
             notes=sl.notes_slide.notes_text_frame.text if sl.has_notes_slide and sl.notes_slide.notes_text_frame else '',
-            **{k:page[k] for k in ('seconds','refs','change','from','old','uncertainty','claim') if k in page}))
+            **{k:page[k] for k in ('seconds','refs','change','from','old','uncertainty','claim','question','strength','qa','cells','bindings','role','must_show') if k in page}))
+    proof.update(goal=plan.get('goal'), reserve=reserve, rehearsal=[])
+    end = 0
+    for spec, row in zip(pages, proof['slides']):
+        end += spec['seconds']
+        note = row['notes']
+        estimate = math.ceil(len(re.findall(r'[\u3400-\u9fff]',note))/4 + len(re.findall(r'[A-Za-z]+|\d+',note))*60/130 + spec.get('pause',0))
+        proof['rehearsal'].append(dict(page=row['page'],end=end,estimated=estimate,slack=spec['seconds']-estimate))
     save(out / 'evidence.json', proof)
     print(target)
 
