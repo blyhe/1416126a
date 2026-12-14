@@ -1,0 +1,8 @@
+{
+  "case_id":"illustration-only", "base":"template.pptx", "name":"talk", "count":3, "seconds":120,
+  "audience":"系统组组会", "slides":[
+    {"layout":0,"slots":{"0":"缓存是否缩短等待？","1":"同机、预热后的配对回放"},"seconds":25,"notes":"先问大家：用户感到的等待，能否只用稳定运行阶段来代表？先限定这次测量的场景。","refs":[{"file":"paper.txt","page":1,"loc":"方法段","quote":"同机、预热后的配对回放"}],"change":"把问题限定到可观测场景"},
+    {"layout":1,"slots":{"0":"预热后，缓存组的中位延迟更低","1":{"text":"表 A · 同机配对回放","rect":[0.06,0.23,0.88,0.14]}},"boxes":[{"rect":[0.12,0.43,0.76,0.29],"table":[["组别","中位延迟"],["基线","18.0 ms"],["缓存","12.0 ms"]]}],"seconds":60,"notes":"请先看第二列，指标越小等待越短。两行使用同一批回放，不能据此推断尾部延迟。接着看测量遗漏的阶段。","refs":[{"file":"paper.txt","page":1,"loc":"表 A，延迟列","quote":"表 A：基线 18.0 ms，缓存 12.0 ms，均为中位延迟。"},{"file":"paper.txt","page":1,"loc":"方法段","quote":"同机、预热后的配对回放"}],"bindings":[{"ref":1,"pair":"基线 18.0 ms"},{"ref":1,"pair":"缓存 12.0 ms"}],"change":"保留原表的精度与单位"},
+    {"layout":1,"slots":{"0":"结果不能外推到冷启动","1":"冷启动未测量\n上线前仍需单独验证"},"seconds":35,"notes":"这里区分未测和无改善。若听众关心首次请求，应另设冷启动对照，这只是后续建议。","refs":[{"file":"paper.txt","page":1,"loc":"限制段","quote":"冷启动未测量"}],"change":"区分观测与部署建议"}
+  ]
+}
