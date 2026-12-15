@@ -42,6 +42,8 @@ def describe(sh, prs):
     if sh.has_table:
         info['rows'] = [[c.text for c in row.cells] for row in sh.table.rows]
     if sh.has_chart:
+        if hasattr(sh.chart.plots[0], 'categories'):
+            info['categories'] = [c.label for c in sh.chart.plots[0].categories]
         info['chart_series'] = [dict(name=s.name,values=list(s.values)) for s in sh.chart.series]
     if hasattr(sh, 'shapes'):
         info['children'] = [describe(s, prs) for s in sh.shapes]
@@ -279,9 +281,14 @@ def build(plan, out):
             allowed = {int(i) for i in page.get('replace',{})} | {prior.placeholders[int(i)].shape_id for i in page.get('slots',{})}
             allowed.update(item['id'] for item in page.get('cells', []))
             diff['unexpected'] = sorted(set(diff['changed'])-allowed | set(diff['removed']))
+        objects = [describe(s, prs) for s in sl.shapes]
+        boxes = page.get('boxes', [])
+        for box, obj in zip(boxes, objects[-len(boxes):]):
+            if 'chart' in box:
+                obj['chart_source'] = dict(box['chart'], source=page['refs'][box['chart']['ref']-1])
         proof['slides'].append(dict(page=n, diff=diff, layout=sl.slide_layout.name,
             layout_part=str(sl.slide_layout.part.partname), master_part=str(sl.slide_layout.slide_master.part.partname),
-            objects=[describe(s, prs) for s in sl.shapes],
+            objects=objects,
             title=sl.shapes.title.text if sl.shapes.title is not None else page.get('claim', ''),
             notes=sl.notes_slide.notes_text_frame.text if sl.has_notes_slide and sl.notes_slide.notes_text_frame else '',
             **{k:page[k] for k in ('seconds','refs','change','from','old','uncertainty','claim','question','strength','qa','cells','bindings','role','must_show') if k in page}))

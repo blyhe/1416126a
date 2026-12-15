@@ -28,7 +28,7 @@ def labels(s):
 
 def numbers(s):
     text = unicodedata.normalize('NFKC', LABEL.sub(' ', s)).replace('−','-')
-    tokens = re.findall(r'[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?(?:\s*(?:%|‰|°C|[μmknMG]?Hz|[μmkn]?g|[μmkn]?m|[μmn]?s|[μmn]?L|[kM]?Pa|[mμ]?V|[mμ]?A|[kmM]?W|秒|小时|毫秒|分钟|人|例)(?![a-zA-Z]))?', text)
+    tokens = re.findall(r'[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?(?:\s*(?:[μmnk]?(?:mol|g|m|L)(?:\s*/\s*(?:[μmnk]?(?:mol|g|m|L|s)|min|h))+|%|‰|°C|[μmknMG]?Hz|[μmkn]?g|[μmkn]?m|[μmn]?s|[μmn]?L|[kM]?Pa|[mμ]?V|[mμ]?A|[kmM]?W|秒|小时|毫秒|分钟|人|例)(?![a-zA-Z]))?', text)
     return [norm(v) for v in tokens]
 
 
@@ -103,7 +103,7 @@ def check(plan, out):
     pages = []
     for n, (sl, spec) in enumerate(zip(prs.slides,plan['slides']), 1):
         content = list(texts(sl.shapes))
-        pages.append(content)
+        pages.append(content.copy())
         note = sl.notes_slide.notes_text_frame.text if sl.has_notes_slide and sl.notes_slide.notes_text_frame else ''
         if not content or sl._element.get('show') in ('0','false'):
             errors.append([n,'空白或隐藏'])
@@ -162,7 +162,7 @@ def check(plan, out):
             title = f"{cfg['label']} ({cfg['unit'].strip()})"
             if not chart.value_axis.has_title or chart.value_axis.axis_title.text_frame.text != title:
                 errors.append([n,'图表纵轴标题或单位不符'])
-            pages[n-1] = pages[n-1] + [*names,*values,cfg['unit'].strip(),cfg['label']]
+            pages[n-1].extend([*names,*values,cfg['unit'].strip(),cfg['label']])
             source = spec['refs'][cfg['ref']-1]
             for value in values:
                 if norm(value+cfg['unit']) not in norm(source['quote']):
@@ -170,6 +170,32 @@ def check(plan, out):
             if labels(source['loc']) - set().union(*(labels(t) for t in content)):
                 errors.append([n,'图表编号未在正文出现'])
         for binding in spec.get('bindings', []):
+            if binding.get('target') == 'chart':
+                index = binding.get('chart', 1)
+                charts = [sh for sh in sl.shapes if sh.has_chart]
+                if type(index) is not int or not 1 <= index <= len(charts):
+                    errors.append([n,'图表绑定序号越界'])
+                    continue
+                shape = charts[index-1]
+                chart = shape.chart
+                ref = binding.get('ref')
+                if type(ref) is not int or not 1 <= ref <= len(spec['refs']):
+                    errors.append([n,'组值引用越界'])
+                    continue
+                quote = norm(spec['refs'][ref-1]['quote'])
+                cfg = next((o.get('chart_source') for o in evidence['slides'][n-1]['objects'] if o['id']==shape.shape_id),None)
+                group, value, unit = (binding.get(k,'') for k in ('group','value','unit'))
+                expected = norm(f'{group} {value} {unit}')
+                categories = [c.label for c in getattr(chart.plots[0],'categories',[])]
+                valid = (group and unit and isinstance(value,str) and re.fullmatch(r'-?\d+(?:\.\d+)?',value)
+                         and categories.count(group)==1 and len(chart.series)==1
+                         and chart.series[0].name.endswith(f'({unit})')
+                         and chart.series[0].values[categories.index(group)]==float(value))
+                if cfg:
+                    valid = valid and ref==cfg['ref'] and [group,value] in cfg['rows'] and unit==cfg['unit'].strip()
+                if not valid or expected != norm(binding.get('pair','')) or expected not in quote:
+                    errors.append([n,'图表组别与数值配对不符',binding.get('pair')])
+                continue
             if type(binding.get('ref')) is not int or not 1 <= binding['ref'] <= len(spec['refs']):
                 errors.append([n,'组值引用越界'])
                 continue
@@ -190,10 +216,13 @@ def check(plan, out):
             errors.append([n,'含论文图表标签的页面没有带标签定位的来源'])
         for code in sorted(slide_code - cited):
             errors.append([n,'图表编号缺少对应证据',code])
-        for t in content + [note]:
+        for t in content:
             for val in numbers(t):
                 if val not in support:
                     errors.append([n,'逐字核验数字或单位',val])
+        for val in numbers(note):
+            if val not in support:
+                errors.append([n,'备注数字或单位缺少证据',val])
         bounds = []
         for s in sl.shapes:
             if not (s.has_table or s.has_chart or s.has_text_frame and s.text.strip() or int(s.shape_type)==13):
@@ -259,6 +288,9 @@ def contract_errors(case, result):
             schema = json.dumps(contract)
             if re.search(r'"\$(?:dynamicRef|recursiveRef|ref)"\s*:\s*"(?!#)',schema):
                 return errors + ['存在外部引用，离线请手动核对']
+            # 平台额外要求的标识不应被封闭式业务字段表排斥。
+            if contract.get('additionalProperties') is False and 'case_id' not in contract.get('properties',{}):
+                contract = {**contract,'properties':{**contract.get('properties',{}),'case_id':{'const':case['case_id']}}}
             validator = validator_for(contract)
             validator.check_schema(contract)
             errors.extend(f'{e.json_path}: {e.message}' for e in validator(contract).iter_errors(result))
